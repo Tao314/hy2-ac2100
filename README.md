@@ -9,9 +9,14 @@ YouTube 等页面局部一直转圈）。DNS 53 不走 UDP 转发，仍由垫片
 全接管的代价是 P2P 打洞类应用经代理 NAT 后可能受限、连接跟踪表多
 一份 UDP 会话——垫片会话上限 128、空闲 120 秒回收兜底，菜单可关。
 
-## 安装
+## 安装（一键）
+在路由器上执行一条命令，自动下载最新 Release 安装包并安装：
 ```sh
-tar xzf hy2-ac2100.tar.gz && cd hy2-ac2100 && ./install.sh
+curl -L https://github.com/Tao314/hy2-ac2100/releases/latest/download/hy2-ac2100.tar.gz | tar xz && cd hy2-ac2100 && ./install.sh
+```
+无 curl 时可用 wget：
+```sh
+wget -O- https://github.com/Tao314/hy2-ac2100/releases/latest/download/hy2-ac2100.tar.gz | tar xz && cd hy2-ac2100 && ./install.sh
 ```
 一键装完不问任何东西；节点装完后在 LuCI 参数设置页填，网关默认关，
 填好后在服务控制页开启。hysteria 二进制不随包：已有则复用，

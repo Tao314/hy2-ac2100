@@ -12,7 +12,7 @@ case "$THRESH_MB" in ''|*[!0-9]*) THRESH_MB=50;; esac
 [ "$THRESH_MB" -gt 90 ] && THRESH_MB=90
 THRESH_KB=$((THRESH_MB * 1024))
 LAST=/tmp/hy2watchdog.last
-for pid in $(pidof hysteria 2>/dev/null); do
+for pid in $(pidof hysteria hysteria-rust 2>/dev/null); do
 	cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)
 	case "$cmd" in *client*) ;; *) continue;; esac
 	rss=""

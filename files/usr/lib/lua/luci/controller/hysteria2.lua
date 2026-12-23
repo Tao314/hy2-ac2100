@@ -24,10 +24,10 @@ local function get_pids()
 	for name in fs.dir("/proc") do
 		if name:match("^%d+$") and not (hy2pid and shimpid) then
 			local link = fs.readlink("/proc/" .. name .. "/exe") or ""
-			if link == "/usr/bin/hysteria" and not hy2pid then
+			if (link == "/usr/bin/hysteria" or link == "/usr/bin/hysteria-rust") and not hy2pid then
 				local cmd = fs.readfile("/proc/" .. name .. "/cmdline") or ""
 				if cmd:find("client", 1, true) then hy2pid = name end
-			elseif link == "/usr/bin/hy2shim" and not shimpid then
+			elseif (link == "/usr/bin/hy2shim" or link == "/usr/bin/hy2shim-rust") and not shimpid then
 				local cmd = fs.readfile("/proc/" .. name .. "/cmdline") or ""
 				if cmd:find("hy2shim", 1, true) then shimpid = name end
 			end
