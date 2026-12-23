@@ -1,0 +1,66 @@
+#!/bin/sh
+# hy2health: cron every minute. Data-plane probe via socks; 3 consecutive
+# failures -> next node (static UCI order, no auto failback, 5min cooldown).
+# All nodes down -> Fail Open (gateway off, direct) + state file.
+STATE=/tmp/hy2health.state
+CNT=/tmp/hy2health.fail
+LAST=/tmp/hy2health.lastswitch
+HPORT=$(uci -q get hysteria2.client.http_port); [ -n "$HPORT" ] || HPORT=1081
+# Report the node actually running: gen_config falls back to the first
+# server when active points at a missing section, so uci active alone
+# can name a node that does not exist. Effective file absent (old
+# init script / not started yet) -> fall back to active as before.
+REQ=$(uci -q get hysteria2.client.active)
+EFF=$(cat /tmp/hy2.effective_node 2>/dev/null)
+[ -n "$EFF" ] || EFF=$REQ
+NODETAG="node=$EFF"
+[ "$EFF" != "$REQ" ] && NODETAG="node=$EFF requested=$REQ mismatch=1"
+# No node configured yet (fresh install): nothing to probe or switch.
+if ! uci -q show hysteria2 | grep -q '=server$'; then
+  echo "state=nonode ts=$(date +%s)" > $STATE; exit 0
+fi
+probe() { # real request through hysteria HTTP proxy; busybox wget only
+  # (no curl dependency). NOTE: generate_204 endpoints return HTTP 204,
+  # which busybox wget reports as failure (exit 4) even via a working
+  # proxy -- use plain-200 connectivity endpoints, two for fallback.
+  http_proxy=http://127.0.0.1:$HPORT wget -q -T 8 -O /dev/null \
+    http://www.msftconnecttest.com/connecttest.txt 2>/dev/null && return 0
+  http_proxy=http://127.0.0.1:$HPORT wget -q -T 8 -O /dev/null \
+    http://detectportal.firefox.com/success.txt 2>/dev/null
+}
+if probe; then
+  echo 0 > $CNT
+  echo "state=ok $NODETAG ts=$(date +%s)" > $STATE
+  exit 0
+fi
+F=$(cat $CNT 2>/dev/null || echo 0); F=$((F+1)); echo $F > $CNT
+echo "state=suspect fails=$F $NODETAG ts=$(date +%s)" > $STATE
+[ $F -lt 3 ] && exit 0
+NOW=$(date +%s); LASTT=$(cat $LAST 2>/dev/null || echo 0)
+[ $((NOW-LASTT)) -lt 300 ] && exit 0
+# pick next server in UCI order after current (the effective node is
+# the one actually failing; if it is not a server section, e.g.
+# legacy, keep the old behaviour of starting from requested active)
+CUR=$EFF
+NODES=$(uci show hysteria2 | sed -n 's/^hysteria2\.\([^.=]*\)=server$/\1/p')
+case " $(echo $NODES) " in *" $CUR "*) ;; *) CUR=$REQ;; esac
+NEXT=""; SEEN=0
+for n in $NODES; do
+  [ "$SEEN" = 1 ] && { NEXT=$n; break; }
+  [ "$n" = "$CUR" ] && SEEN=1
+done
+[ -z "$NEXT" ] && NEXT=$(echo $NODES | awk '{print $1}')
+if [ -z "$NEXT" ] || [ "$NEXT" = "$CUR" ]; then
+  /usr/bin/hy2gw off >/dev/null 2>&1
+  echo "state=degraded failopen=1 ts=$NOW" > $STATE
+  echo $NOW > $LAST; echo 0 > $CNT; exit 0
+fi
+uci set hysteria2.client.active=$NEXT; uci commit hysteria2
+/etc/init.d/hysteria-client restart >/dev/null 2>&1
+echo $NOW > $LAST; echo 0 > $CNT
+sleep 5
+if probe; then
+  echo "state=ok node=$NEXT switched_from=$CUR ts=$(date +%s)" > $STATE
+else
+  echo "state=suspect node=$NEXT switched_from=$CUR ts=$(date +%s)" > $STATE
+fi

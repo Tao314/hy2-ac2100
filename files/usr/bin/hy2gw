@@ -1,0 +1,289 @@
+#!/bin/sh
+# hy2gw: transparent gateway master switch for the hy2shim split routing.
+# on/off toggles the PREROUTING jumps live and persists the flag in UCI
+# (hysteria2.gateway.enabled), which /etc/firewall.user honors at boot.
+#
+# UDP forwarding (QUIC etc.) has two independent switches, mirroring the
+# Hy2/TCP rows in LuCI:
+#   autostart  UCI hysteria2.gateway.udp (default on when unset): whether
+#              UDP takeover is applied at boot / gateway-on. Changing it
+#              does not touch the current running state.
+#   running    the live mangle TPROXY jump. Stopping it does not change
+#              autostart.
+# Foreign UDP/443 (QUIC) is never proxied: QUIC-in-QUIC through the Hy2
+# tunnel collapses YouTube to ~1Mbps, so when the gateway is on it is
+# REJECTed (filter FORWARD, icmp-port-unreachable) and browsers fall
+# back to TCP at once; other UDP is forwarded normally. Gateway off
+# removes both the TPROXY and the REJECT jumps (full direct).
+
+udp_enabled() {
+	[ "$(uci -q get hysteria2.gateway.udp)" != "0" ]
+}
+
+gateway_enabled() {
+	[ "$(uci -q get hysteria2.gateway.enabled)" != "0" ]
+}
+
+udp_running() {
+	iptables -t mangle -C PREROUTING -i br-lan -p udp -j HY2UDP 2>/dev/null
+}
+
+# common bypass head for both UDP chains: private nets, server IPs
+# (mirrored from the single-IP RETURNs of HY2TCP), mainland routes.
+fill_bypass() { # table chain
+	for net in 0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 \
+		172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+		iptables -t "$1" -A "$2" -d $net -j RETURN
+	done
+	iptables -t nat -S HY2TCP 2>/dev/null | \
+		awk '$2=="HY2TCP" && $3=="-d" && $4 ~ /^[0-9.]+(\/32)?$/ && $6=="RETURN" {sub(/\/32$/,"",$4); print $4}' | \
+		while read ip; do
+			iptables -t "$1" -A "$2" -d $ip -j RETURN
+		done
+}
+
+fill_udp_chain() {
+	fill_bypass mangle HY2UDP
+	iptables -t mangle -A HY2UDP -p udp --dport 53 -j RETURN
+	iptables -t mangle -A HY2UDP -m set --match-set chnroute dst -j RETURN
+	# QUIC never proxied (see header): let it fall through to the
+	# filter FORWARD reject so browsers use TCP instead.
+	iptables -t mangle -A HY2UDP -p udp --dport 443 -j RETURN
+	iptables -t mangle -A HY2UDP -p udp -j TPROXY --on-port 12347 --tproxy-mark 0x2/0x2
+}
+
+fill_noquic_chain() {
+	# REJECT is only valid in filter INPUT/FORWARD/OUTPUT chains,
+	# not in mangle PREROUTING.
+	fill_bypass filter HY2NOQUIC
+	iptables -A HY2NOQUIC -m set --match-set chnroute dst -j RETURN
+	iptables -A HY2NOQUIC -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+}
+
+setup_udp() {
+	ip rule show | grep -q "fwmark 0x2" || ip rule add fwmark 0x2 table 101
+	ip route show table 101 | grep -q "^local default" || \
+		ip route add local default dev lo table 101
+	if ! iptables -t mangle -L HY2UDP -n >/dev/null 2>&1; then
+		iptables -t mangle -N HY2UDP
+		fill_udp_chain
+	fi
+	iptables -C INPUT -s 192.168.0.0/16 -p udp --dport 12347 -j ACCEPT 2>/dev/null || \
+		iptables -I INPUT 1 -s 192.168.0.0/16 -p udp --dport 12347 -j ACCEPT
+}
+
+setup_noquic() {
+	# clean up the short-lived broken mangle-table version if present
+	iptables -t mangle -D PREROUTING -i br-lan -p udp --dport 443 -j HY2NOQUIC 2>/dev/null
+	iptables -t mangle -F HY2NOQUIC 2>/dev/null
+	iptables -t mangle -X HY2NOQUIC 2>/dev/null
+	if ! iptables -L HY2NOQUIC -n >/dev/null 2>&1; then
+		iptables -N HY2NOQUIC
+		fill_noquic_chain
+	fi
+}
+
+add_udp_jump() {
+	setup_udp
+	iptables -t mangle -C PREROUTING -i br-lan -p udp -j HY2UDP 2>/dev/null || \
+		iptables -t mangle -A PREROUTING -i br-lan -p udp -j HY2UDP
+}
+
+del_udp_jump() {
+	iptables -t mangle -D PREROUTING -i br-lan -p udp -j HY2UDP 2>/dev/null
+	return 0
+}
+
+add_noquic_jump() {
+	setup_noquic
+	# must precede fw3 zone_lan_forward ACCEPT, so insert at the top;
+	# delete first to stay idempotent and to fix older appended jumps
+	del_noquic_jump
+	iptables -I FORWARD 1 -i br-lan -p udp --dport 443 -j HY2NOQUIC
+}
+
+del_noquic_jump() {
+	iptables -D FORWARD -i br-lan -p udp --dport 443 -j HY2NOQUIC 2>/dev/null
+	return 0
+}
+
+# 443 reject stays in both running states (gateway on); running on
+# additionally TPROXYs the rest of UDP.
+udp_run_on() {
+	if gateway_enabled; then
+		add_noquic_jump
+		add_udp_jump
+	fi
+}
+
+udp_run_off() {
+	del_udp_jump
+	if gateway_enabled; then
+		add_noquic_jump
+	fi
+}
+
+# Passive traffic accounting for the status page: kernel counters only,
+# no probing. HY2ACC_UP (mangle PREROUTING, LAN in) classifies exactly
+# like the proxy split (private/server/bypass/chnroute/QUIC direct) and
+# counts the rest = proxied upload. HY2ACC_DOWN (mangle OUTPUT, LAN out)
+# counts shim replies: TCP sport 12347, UDP replies (sport = original
+# dst port, so exclude local services 53/67/123). Counters live as long
+# as the chains; existing chains are kept to preserve cumulative totals.
+setup_acc() {
+	if ! iptables -t mangle -L HY2ACC_UP -n >/dev/null 2>&1; then
+		iptables -t mangle -N HY2ACC_UP
+		fill_bypass mangle HY2ACC_UP
+		for ip in $(cat /etc/hy2bypass.ips 2>/dev/null) $(uci -q get hysteria2.bypass.bypass_ip); do
+			iptables -t mangle -A HY2ACC_UP -d "$ip" -m comment --comment hy2bypass -j RETURN 2>/dev/null
+		done
+		iptables -t mangle -A HY2ACC_UP -p udp --dport 53 -j RETURN
+		iptables -t mangle -A HY2ACC_UP -m set --match-set chnroute dst -j RETURN
+		iptables -t mangle -A HY2ACC_UP -p udp --dport 443 -j RETURN
+		iptables -t mangle -A HY2ACC_UP -p tcp -m comment --comment hy2acc
+		iptables -t mangle -A HY2ACC_UP -p udp -m comment --comment hy2acc
+		iptables -t mangle -A HY2ACC_UP -j RETURN
+	fi
+	if ! iptables -t mangle -L HY2ACC_DOWN -n >/dev/null 2>&1; then
+		iptables -t mangle -N HY2ACC_DOWN
+		iptables -t mangle -A HY2ACC_DOWN -d 224.0.0.0/4 -j RETURN
+		iptables -t mangle -A HY2ACC_DOWN -p udp --sport 53 -j RETURN
+		iptables -t mangle -A HY2ACC_DOWN -p udp --sport 67 -j RETURN
+		iptables -t mangle -A HY2ACC_DOWN -p udp --sport 123 -j RETURN
+		iptables -t mangle -A HY2ACC_DOWN -p tcp --sport 12347 -m comment --comment hy2acc
+		iptables -t mangle -A HY2ACC_DOWN -p udp -m comment --comment hy2acc
+		iptables -t mangle -A HY2ACC_DOWN -j RETURN
+	fi
+	iptables -t mangle -C PREROUTING -i br-lan -j HY2ACC_UP 2>/dev/null || \
+		iptables -t mangle -I PREROUTING 1 -i br-lan -j HY2ACC_UP
+	iptables -t mangle -C OUTPUT -o br-lan -j HY2ACC_DOWN 2>/dev/null || \
+		iptables -t mangle -A OUTPUT -o br-lan -j HY2ACC_DOWN
+}
+
+del_acc_jumps() {
+	iptables -t mangle -D PREROUTING -i br-lan -j HY2ACC_UP 2>/dev/null
+	iptables -t mangle -D OUTPUT -o br-lan -j HY2ACC_DOWN 2>/dev/null
+	return 0
+}
+
+add_jumps() {
+	iptables -t nat -C PREROUTING -i br-lan -p tcp -j HY2TCP 2>/dev/null || \
+		iptables -t nat -A PREROUTING -i br-lan -p tcp -j HY2TCP
+	iptables -t nat -C PREROUTING -i br-lan -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || \
+		iptables -t nat -A PREROUTING -i br-lan -p udp --dport 53 -j REDIRECT --to-ports 53
+	iptables -t nat -C PREROUTING -i br-lan -p tcp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || \
+		iptables -t nat -A PREROUTING -i br-lan -p tcp --dport 53 -j REDIRECT --to-ports 53
+	add_noquic_jump
+	setup_acc
+	if udp_enabled; then
+		add_udp_jump
+	else
+		del_udp_jump
+	fi
+}
+
+del_jumps() {
+	iptables -t nat -D PREROUTING -i br-lan -p tcp -j HY2TCP 2>/dev/null
+	iptables -t nat -D PREROUTING -i br-lan -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null
+	iptables -t nat -D PREROUTING -i br-lan -p tcp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null
+	del_udp_jump
+	del_noquic_jump
+	del_acc_jumps
+	return 0
+}
+
+case "$1" in
+	on)
+		add_jumps
+		uci set hysteria2.gateway.enabled='1'
+		uci commit hysteria2
+		echo "gateway on"
+		;;
+	off)
+		del_jumps
+		uci set hysteria2.gateway.enabled='0'
+		uci commit hysteria2
+		echo "gateway off"
+		;;
+	status)
+		if iptables -t nat -C PREROUTING -i br-lan -p tcp -j HY2TCP 2>/dev/null; then
+			echo on
+		else
+			echo off
+		fi
+		;;
+	udp_on)
+		uci set hysteria2.gateway.udp='1'
+		uci commit hysteria2
+		udp_run_on
+		echo "udp on"
+		;;
+	udp_off)
+		uci set hysteria2.gateway.udp='0'
+		uci commit hysteria2
+		udp_run_off
+		echo "udp off"
+		;;
+	udp_auto_on)
+		uci set hysteria2.gateway.udp='1'
+		uci commit hysteria2
+		echo "udp autostart on"
+		;;
+	udp_auto_off)
+		uci set hysteria2.gateway.udp='0'
+		uci commit hysteria2
+		echo "udp autostart off"
+		;;
+	udp_run_on)
+		udp_run_on
+		echo "udp running on"
+		;;
+	udp_run_off)
+		udp_run_off
+		echo "udp running off"
+		;;
+	udp_restart)
+		# rebuild both chains and reapply per current running state;
+		# the shim process is not touched, TCP is unaffected.
+		was_running=0
+		udp_running && was_running=1
+		del_udp_jump
+		del_noquic_jump
+		iptables -t mangle -N HY2UDP 2>/dev/null
+		iptables -t mangle -F HY2UDP
+		fill_udp_chain
+		iptables -N HY2NOQUIC 2>/dev/null
+		iptables -F HY2NOQUIC
+		fill_noquic_chain
+		if gateway_enabled; then
+			add_noquic_jump
+			if [ "$was_running" = "1" ]; then
+				add_udp_jump
+			fi
+		fi
+		[ -x /usr/bin/hy2bypass ] && /usr/bin/hy2bypass fw
+		echo "udp restarted"
+		;;
+	udp_status)
+		if udp_running; then
+			echo on
+		else
+			echo off
+		fi
+		;;
+	udp_auto_status)
+		if udp_enabled; then
+			echo on
+		else
+			echo off
+		fi
+		;;
+	acc)
+		# (re)install accounting chains+jumps without touching gateway state
+		if gateway_enabled; then setup_acc; echo "acc on"; else echo "acc skipped (gateway off)"; fi
+		;;
+	*)
+		echo "usage: hy2gw on|off|status|acc|udp_on|udp_off|udp_auto_on|udp_auto_off|udp_run_on|udp_run_off|udp_restart|udp_status|udp_auto_status" >&2
+		exit 1
+		;;
+esac

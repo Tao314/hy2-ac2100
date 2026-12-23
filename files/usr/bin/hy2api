@@ -1,0 +1,198 @@
+#!/bin/sh
+# Hy2 LuCI backend (24.10 JS views call this via fs.exec). JSON on stdout.
+# Usage: hy2api status|action <act> [sec]|logs|diag|ping
+jesc() { printf '%s' "$1" | awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,"\\r"); if(NR>1) printf "\\n"; printf "%s",$0}'; }
+case "$1" in
+status)
+	# Fast path (polled every 2s): one /proc scan, one iptables-save,
+	# one ipset header, one uci show. ~8 execs instead of ~330
+	# (old: readlink per proc x3, iptables -L x5 + -C x2, full ipset
+	# dump, uci get x5). JSON fields/counters unchanged.
+	hy2pid=""; shimpid=""
+	for pid in $(pidof hysteria 2>/dev/null); do
+		cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)
+		case "$cmd" in *client*) hy2pid=$pid; break;; esac
+	done
+	shimpid=$(pidof hy2shim 2>/dev/null); shimpid=${shimpid%% *}
+	# rss via shell builtin read, no awk fork
+	hy2rss=null; shimrss=null
+	if [ -n "$hy2pid" ] && [ -r /proc/$hy2pid/status ]; then
+		while read -r k v rest; do [ "$k" = "VmRSS:" ] && { hy2rss=$v; break; }; done < /proc/$hy2pid/status
+	fi
+	if [ -n "$shimpid" ] && [ -r /proc/$shimpid/status ]; then
+		while read -r k v rest; do [ "$k" = "VmRSS:" ] && { shimrss=$v; break; }; done < /proc/$shimpid/status
+	fi
+	[ -e /etc/rc.d/S99hysteria-client ] && hy2auto=true || hy2auto=false
+	[ -e /etc/rc.d/S99hy2shim ] && shimauto=true || shimauto=false
+	hs=""; [ -r /tmp/hy2health.state ] && IFS= read -r hs < /tmp/hy2health.state
+	wdlast=null; [ -r /tmp/hy2watchdog.last ] && IFS= read -r wdlast < /tmp/hy2watchdog.last
+	case "$wdlast" in ''|*[!0-9]*) wdlast=null;; esac
+	case "$hs" in *state=ok*) conn=true;; *) conn=false;; esac
+	# All iptables counters/flags from a single iptables-save -c dump.
+	# proxied/direct/udp_pkts = first matching rule pkts (as before);
+	# acc_* = sum of hy2acc rule bytes in HY2ACC_UP/DOWN (as before).
+	read -r proxied direct udpp acc_up acc_down udprun udprej <<EOF
+$(iptables-save -c 2>/dev/null | awk '
+	/^\*/ { tbl = substr($0, 2); next }
+	/^\[[0-9]+:[0-9]+\] -A / {
+		i = index($0, ":"); j = index($0, "]")
+		pkts = substr($0, 2, i - 2); bytes = substr($0, i + 1, j - i - 1)
+		if (tbl == "nat" && index($0, "-A HY2TCP ")) {
+			if (!ps && index($0, "REDIRECT")) { proxied = pkts; ps = 1 }
+			if (!ds && index($0, "chnroute")) { direct = pkts; ds = 1 }
+		} else if (tbl == "mangle") {
+			if (!us && index($0, "-A HY2UDP ") && index($0, "TPROXY")) { udpp = pkts; us = 1 }
+			if (index($0, "-A HY2ACC_UP ") && index($0, "hy2acc")) acc_up += bytes
+			if (index($0, "-A HY2ACC_DOWN ") && index($0, "hy2acc")) acc_down += bytes
+			if (index($0, "-A PREROUTING ") && index($0, "-i br-lan") && \
+			    index($0, "-p udp") && index($0, "-j HY2UDP")) udprun = 1
+		} else if (tbl == "filter") {
+			if (index($0, "-A FORWARD ") && index($0, "-i br-lan") && \
+			    index($0, "--dport 443") && index($0, "-j HY2NOQUIC")) udprej = 1
+		}
+	}
+	END { printf "%d %d %d %d %d %d %d\n", proxied, direct, udpp, \
+		acc_up, acc_down, udprun, udprej }')
+EOF
+	[ "$udprun" = 1 ] && udprun=true || udprun=false
+	[ "$udprej" = 1 ] && udprej=true || udprej=false
+	# terse: header only, not the full ~3858-entry dump
+	entries=0
+	while IFS= read -r line; do
+		case "$line" in "Number of entries:"*) entries=${line##* };; esac
+	done <<EOF
+$(ipset list chnroute -t 2>/dev/null)
+EOF
+	# one uci show for active/host/port/gateway (awk json-escapes strings)
+	# server.active is the node actually in effect (gen_config writes
+	# /tmp/hy2.effective_node; active may point at a missing section and
+	# fall back). File absent -> report uci active as before.
+	eff=$(cat /tmp/hy2.effective_node 2>/dev/null)
+	case "$eff" in *[!A-Za-z0-9_-]*) eff="";; esac
+	{ IFS= read -r active; IFS= read -r host; IFS= read -r port
+	  IFS= read -r requested; IFS= read -r mismatch
+	  IFS= read -r gw; IFS= read -r udp
+	  IFS= read -r wden; IFS= read -r wdmb; } <<EOF
+$(uci show hysteria2 2>/dev/null | awk -v eff="$eff" '
+	function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+	{
+		i = index($0, "="); if (!i) next
+		split(substr($0, 1, i - 1), k, ".")
+		v = substr($0, i + 1); sub(/^'\''/, "", v); sub(/'\''$/, "", v)
+		if (k[2] == "client" && k[3] == "active") active = v
+		else if (k[2] == "gateway" && k[3] == "enabled") gw = v
+		else if (k[2] == "gateway" && k[3] == "udp") udp = v
+		else if (k[2] == "watchdog" && k[3] == "enabled") wden = v
+		else if (k[2] == "watchdog" && k[3] == "threshold_mb") wdmb = v
+		else if (k[3] == "server_host") host[k[2]] = v
+		else if (k[3] == "server_port") port[k[2]] = v
+	}
+	END {
+		req = active; mismatch = "false"
+		if (eff != "") {
+			active = eff
+			if (eff != req) mismatch = "true"
+		}
+		sec = (eff == "legacy") ? "client" : active
+		print esc(active); print esc(host[sec]); print esc(port[sec])
+		print esc(req); print mismatch
+		print (gw == "0" ? "false" : "true")
+		print (udp == "0" ? "false" : "true")
+		print (wden == "0" ? "false" : "true")
+		print (wdmb ~ /^[0-9]+$/ ? wdmb : 50)
+	}')
+EOF
+	if [ -n "$hy2pid" ]; then
+		hy2="{\"running\":true,\"pid\":$hy2pid,\"rss_kb\":$hy2rss,\"autostart\":$hy2auto,\"connected\":$conn}"
+	else
+		hy2="{\"running\":false,\"pid\":null,\"rss_kb\":null,\"autostart\":$hy2auto,\"connected\":$conn}"
+	fi
+	if [ -n "$shimpid" ]; then
+		shim="{\"running\":true,\"pid\":$shimpid,\"rss_kb\":$shimrss,\"autostart\":$shimauto}"
+	else
+		shim="{\"running\":false,\"pid\":null,\"rss_kb\":null,\"autostart\":$shimauto}"
+	fi
+	printf '{"server":{"active":"%s","host":"%s","port":"%s","requested":"%s","mismatch":%s},"hy2":%s,"shim":%s,"connected":%s,"traffic":{"up_bytes":%s,"down_bytes":%s},"watchdog":{"enabled":%s,"threshold_mb":%s,"last_ts":%s},"gateway":{"enabled":%s,"udp":%s,"udp_auto":%s,"udp_running":%s,"udp_reject":%s,"udp_pid":%s,"proxied_pkts":%s,"direct_pkts":%s,"udp_pkts":%s,"chnroute_entries":%s}}\n' \
+		"$active" "$host" "$port" "$requested" "$mismatch" "$hy2" "$shim" "$conn" \
+		"${acc_up:-0}" "${acc_down:-0}" $wden "${wdmb:-50}" $wdlast \
+		$gw $udp $udp $udprun $udprej "${shimpid:-null}" "${proxied:-0}" "${direct:-0}" "${udpp:-0}" "${entries:-0}"
+	;;
+action)
+	act=$2; ok=true; msg=""
+	run() { "$@" >/dev/null 2>&1 || ok=false; }
+	case "$act" in
+		hy2_restart) run /etc/init.d/hysteria-client restart;;
+		hy2_start) run /etc/init.d/hysteria-client start;;
+		hy2_stop) run /etc/init.d/hysteria-client stop;;
+		hy2_auto_on) run /etc/init.d/hysteria-client enable;;
+		hy2_auto_off) run /etc/init.d/hysteria-client disable;;
+		shim_restart) run /etc/init.d/hy2shim restart;;
+		shim_start) run /etc/init.d/hy2shim start;;
+		shim_stop) run /etc/init.d/hy2shim stop;;
+		shim_auto_on) run /etc/init.d/hy2shim enable;;
+		shim_auto_off) run /etc/init.d/hy2shim disable;;
+		gw_on) run /usr/bin/hy2gw on;;
+		gw_off) run /usr/bin/hy2gw off;;
+		udp_on|udp_off|udp_auto_on|udp_auto_off|udp_run_on|udp_run_off|udp_restart) run /usr/bin/hy2gw $act;;
+		apply_node)
+			sec=$3
+			if echo "$sec" | grep -qE '^[A-Za-z0-9_-]+$' && [ "$(uci -q get hysteria2.$sec)" = server ]; then
+				uci set hysteria2.client.active=$sec; uci commit hysteria2
+				run /etc/init.d/hysteria-client restart
+			else ok=false; msg="节点不存在"; fi;;
+		gw_update)
+			out=$(/usr/bin/chnroute-update 2>&1); [ $? -eq 0 ] || ok=false; msg=$out;;
+		bypass_apply) run /usr/bin/hy2bypass apply;;
+		watchdog_threshold)
+			mb=$3
+			case "$mb" in ''|*[!0-9]*) ok=false; msg="阈值须为 20–90 的整数 MB";;
+			*) if [ "$mb" -lt 20 ] || [ "$mb" -gt 90 ]; then ok=false; msg="阈值须为 20–90 的整数 MB"
+			   else uci set hysteria2.watchdog=watchdog; uci set hysteria2.watchdog.threshold_mb=$mb
+			        uci -q get hysteria2.watchdog.enabled >/dev/null || uci set hysteria2.watchdog.enabled=1
+			        uci commit hysteria2 || ok=false; msg="阈值已保存为 ${mb}MB，立即生效"; fi;; esac;;
+		watchdog_on|watchdog_off)
+			uci set hysteria2.watchdog=watchdog
+			[ "$act" = watchdog_on ] && uci set hysteria2.watchdog.enabled=1 || uci set hysteria2.watchdog.enabled=0
+			uci -q get hysteria2.watchdog.threshold_mb >/dev/null || uci set hysteria2.watchdog.threshold_mb=50
+			uci commit hysteria2 || ok=false;;
+		*) ok=false; msg="unknown action";;
+	esac
+	printf '{"ok":%s,"msg":"%s"}\n' $ok "$(jesc "$msg")"
+	;;
+logs)
+	# logread -e filters in logd (no full dump); jesc escapes tabs in
+	# hysteria lines, which previously broke JSON.parse in the view.
+	hy2l=$(logread -e hysteria 2>/dev/null | tail -30 | sed 's/\x1b\[[0-9;]*m//g')
+	shiml=$(logread -e hy2shim 2>/dev/null | tail -30 | sed 's/\x1b\[[0-9;]*m//g')
+	printf '{"hy2":"%s","shim":"%s"}\n' "$(jesc "$hy2l")" "$(jesc "$shiml")"
+	;;
+diag)
+	proxy=$(http_proxy=http://127.0.0.1:1081 wget -q -T 12 -O - http://api.ip.sb/ip 2>/dev/null | tr -d ' \n')
+	direct=$(wget -q -T 12 -O - http://api.ip.sb/ip 2>/dev/null | tr -d ' \n')
+	dns=$(nslookup www.google.com 127.0.0.1 2>/dev/null | awk '/^Address( [0-9]+)?: /{a=$NF} END{print a}')
+	printf '{"proxy_exit":"%s","direct_exit":"%s","dns":"%s"}\n' "$(jesc "$proxy")" "$(jesc "$direct")" "$(jesc "$dns")"
+	;;
+ping)
+	out="{"
+	for sec in $(uci show hysteria2 2>/dev/null | sed -n "s/^hysteria2\.\([A-Za-z0-9_-]*\)=server$/\1/p"); do
+		host=$(uci -q get hysteria2.$sec.server_host)
+		echo "$host" | grep -qE '^[A-Za-z0-9.-]+$' || continue
+		ping -c 3 -W 1 $host > /tmp/hy2ping.$sec 2>/dev/null &
+	done
+	wait
+	first=1
+	for sec in $(uci show hysteria2 2>/dev/null | sed -n "s/^hysteria2\.\([A-Za-z0-9_-]*\)=server$/\1/p"); do
+		ms=$(sed -n 's/.*round-trip[^=]*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p' /tmp/hy2ping.$sec 2>/dev/null)
+		[ -z "$ms" ] && ms=$(sed -n 's/.*time=\([0-9.]*\).*/\1/p' /tmp/hy2ping.$sec 2>/dev/null | head -1)
+		[ $first -eq 1 ] && first=0 || out="$out,"
+		if [ -n "$ms" ]; then
+			out="$out\"$sec\":{\"ok\":true,\"ms\":$(printf '%.0f' $ms)}"
+		else
+			out="$out\"$sec\":{\"ok\":false}"
+		fi
+		rm -f /tmp/hy2ping.$sec
+	done
+	echo "$out}"
+	;;
+*) echo '{"ok":false,"msg":"usage"}';;
+esac

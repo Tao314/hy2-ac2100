@@ -1,0 +1,113 @@
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+
+yq() {
+  # Always single-quote: a bare all-digit value would be parsed by YAML
+  # as a number and silently change the password.
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+}
+
+# Numeric UCI option with default; non-numeric input falls back (also
+# prevents YAML injection through hand-edited config values).
+numopt() {
+  local v=$(uci -q get "hysteria2.client.$1")
+  case "$v" in ''|*[!0-9]*) echo "$2" ;; *) echo "$v" ;; esac
+}
+
+gen_config() {
+  [ -f /etc/config/hysteria2 ] || return 0
+  local sec host port auth obfs_e obfs_pw sni ins sa sp ha hp
+  local bw_up bw_down fast_open isw msw icw mcw idle keepalive
+  # Active server section; fall back to first server, then legacy client fields.
+  sec=$(uci -q get hysteria2.client.active)
+  if [ -z "$sec" ] || [ "$(uci -q get hysteria2.$sec)" != "server" ]; then
+    sec=$(uci -q show hysteria2 | sed -n "s/^hysteria2\.\([^.=]*\)=server$/\1/p" | head -1)
+  fi
+  if [ -n "$sec" ]; then
+    host=$(uci -q get hysteria2.$sec.server_host)
+    port=$(uci -q get hysteria2.$sec.server_port)
+    auth=$(uci -q get hysteria2.$sec.auth)
+    obfs_e=$(uci -q get hysteria2.$sec.obfs_enabled)
+    obfs_pw=$(uci -q get hysteria2.$sec.obfs_password)
+    sni=$(uci -q get hysteria2.$sec.sni)
+    ins=$(uci -q get hysteria2.$sec.insecure)
+  else
+    host=$(uci -q get hysteria2.client.server_host)
+    port=$(uci -q get hysteria2.client.server_port)
+    auth=$(uci -q get hysteria2.client.auth)
+    obfs_e=$(uci -q get hysteria2.client.obfs_enabled)
+    obfs_pw=$(uci -q get hysteria2.client.obfs_password)
+    sni=$(uci -q get hysteria2.client.sni)
+    ins=$(uci -q get hysteria2.client.insecure)
+  fi
+  sa=$(uci -q get hysteria2.client.socks_addr)
+  sp=$(uci -q get hysteria2.client.socks_port)
+  ha=$(uci -q get hysteria2.client.http_addr)
+  hp=$(uci -q get hysteria2.client.http_port)
+  [ -n "$host" ] && [ -n "$auth" ] || return 1
+  [ -n "$port" ] || port=443
+  [ -n "$sni" ] || sni="$host"
+  # Performance tuning (UCI hysteria2.client.*, see README 性能调优).
+  # Bandwidth feeds Brutal congestion control: declaring far below the
+  # real line rate caps throughput; SH measured default 40/40 mbps
+  # (100 over-sends and worsens memory growth). 0 omits bandwidth (BBR).
+  bw_up=$(numopt bw_up 40)
+  bw_down=$(numopt bw_down 40)
+  fast_open=$(uci -q get hysteria2.client.fast_open); [ -n "$fast_open" ] || fast_open=1
+  # QUIC receive windows, SH single-variable measured defaults:
+  # stream init2/max4MiB, connection init4/max6MiB. Smaller windows
+  # (stream1/conn2MiB) tested worse; do not shrink as a batch.
+  isw=$(numopt quic_init_stream_window 2097152)
+  msw=$(numopt quic_max_stream_window 4194304)
+  icw=$(numopt quic_init_conn_window 4194304)
+  mcw=$(numopt quic_max_conn_window 6291456)
+  idle=$(numopt quic_max_idle_timeout 60)
+  # 20s keepalive keeps CGNAT UDP mappings from expiring while idle.
+  keepalive=$(numopt quic_keepalive 20)
+  {
+    printf "server: %s:%s\n" "$host" "$port"
+    printf "auth: %s\n" "$(yq "$auth")"
+    if [ "$obfs_e" = "1" ]; then
+      printf "obfs:\n  type: salamander\n  salamander:\n    password: %s\n" "$(yq "$obfs_pw")"
+    fi
+    if [ "$ins" = "1" ]; then
+      printf "tls:\n  sni: %s\n  insecure: true\n" "$sni"
+    else
+      printf "tls:\n  sni: %s\n  insecure: false\n" "$sni"
+    fi
+    if [ "$bw_up" != "0" ] || [ "$bw_down" != "0" ]; then
+      printf "bandwidth:\n  up: %s mbps\n  down: %s mbps\n  disableLossCompensation: true\n" "$bw_up" "$bw_down"
+    fi
+    [ "$fast_open" = "1" ] && printf "fastOpen: true\n"
+    printf "quic:\n  initStreamReceiveWindow: %s\n  maxStreamReceiveWindow: %s\n  initConnectionReceiveWindow: %s\n  maxConnectionReceiveWindow: %s\n  maxIdleTimeout: %ss\n  keepAlivePeriod: %ss\n  disablePathMTUDiscovery: false\n" \
+      "$isw" "$msw" "$icw" "$mcw" "$idle" "$keepalive"
+    printf "log:\n  level: warn\n"
+    printf "socks5:\n  listen: %s:%s\n" "$sa" "$sp"
+    printf "http:\n  listen: %s:%s\n" "$ha" "$hp"
+  } > /etc/hysteria/client.yaml.new
+  chmod 600 /etc/hysteria/client.yaml.new
+  mv /etc/hysteria/client.yaml.new /etc/hysteria/client.yaml
+  # Record the node actually in effect: active may point at a missing
+  # section and silently fall back above; health/status must report the
+  # real node, not the requested one. Best-effort, never block startup.
+  { printf '%s\n' "${sec:-legacy}" > /tmp/hy2.effective_node.new && \
+    mv /tmp/hy2.effective_node.new /tmp/hy2.effective_node; } 2>/dev/null || true
+}
+
+start_service() {
+  if ! gen_config; then
+    logger -t hysteria-client "no node configured yet; add one in LuCI (Hysteria2 参数设置)"
+    return 0
+  fi
+  procd_open_instance
+  procd_set_param command /usr/bin/hysteria client -c /etc/hysteria/client.yaml
+  # No GOMEMLIMIT/GOGC: 24MiB caused GC jitter, 36MiB did not help
+  # (SH measured 2026-12-15/16). Memory watchdog guards OOM instead.
+  procd_set_param env GODEBUG=madvdontneed=1 HYSTERIA_LOG_LEVEL=warn
+  procd_set_param respawn 3600 5 5
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_set_param file /etc/hysteria/client.yaml
+  procd_close_instance
+}

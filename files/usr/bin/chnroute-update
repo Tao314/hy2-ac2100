@@ -1,0 +1,21 @@
+#!/bin/sh
+# chnroute-update: atomic weekly update. Download -> validate -> ipset swap.
+# On any failure the old set stays untouched.
+URL=http://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone
+TMP=/tmp/cn.zone.new
+HPORT=$(uci -q get hysteria2.client.http_port); [ -n "$HPORT" ] || HPORT=1081
+http_proxy=http://127.0.0.1:$HPORT wget -q -T 60 -O "$TMP" "$URL" || { echo "下载失败，保留旧表"; exit 1; }
+N=$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$TMP")
+[ "$N" -ge 1000 ] || { echo "数据异常：仅 $N 条，保留旧表"; exit 1; }
+ipset create chnroute_new hash:net family inet hashsize 8192 maxelem 100000 -exist
+ipset flush chnroute_new
+grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$TMP" | sed 's/^/add chnroute_new /' > /tmp/chnroute_new.ipset
+ipset restore -f /tmp/chnroute_new.ipset || { ipset destroy chnroute_new; echo "加载失败，保留旧表"; exit 1; }
+ipset create chnroute hash:net family inet hashsize 8192 maxelem 100000 -exist
+ipset swap chnroute_new chnroute && ipset destroy chnroute_new
+{ echo "create chnroute hash:net family inet hashsize 8192 maxelem 100000 -exist"
+  echo "flush chnroute"
+  grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$TMP" | sed 's/^/add chnroute /'
+} > /etc/chnroute.ipset.new && mv /etc/chnroute.ipset.new /etc/chnroute.ipset
+rm -f "$TMP" /tmp/chnroute_new.ipset
+echo "更新成功：$N 条网段"

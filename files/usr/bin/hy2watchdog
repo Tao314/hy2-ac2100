@@ -1,0 +1,36 @@
+#!/bin/sh
+# hy2watchdog: cron every minute, zero resident. If hysteria client
+# VmRSS exceeds threshold (default 50MB: above normal-traffic
+# 33-38MB, below the 58MB+ OOM zone on 128MB routers), restart
+# hysteria-client before the kernel OOM-kills it. 5min cooldown
+# prevents restart loops (old 32MB watchdog looped: threshold was
+# below normal RSS). Switch: hysteria2.watchdog.enabled (default on).
+[ "$(uci -q get hysteria2.watchdog.enabled)" = "0" ] && exit 0
+THRESH_MB=$(uci -q get hysteria2.watchdog.threshold_mb)
+case "$THRESH_MB" in ''|*[!0-9]*) THRESH_MB=50;; esac
+[ "$THRESH_MB" -lt 20 ] && THRESH_MB=20
+[ "$THRESH_MB" -gt 90 ] && THRESH_MB=90
+THRESH_KB=$((THRESH_MB * 1024))
+LAST=/tmp/hy2watchdog.last
+for pid in $(pidof hysteria 2>/dev/null); do
+	cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)
+	case "$cmd" in *client*) ;; *) continue;; esac
+	rss=""
+	while read -r k v rest; do
+		[ "$k" = "VmRSS:" ] && { rss=$v; break; }
+	done < /proc/$pid/status 2>/dev/null
+	[ -n "$rss" ] || continue
+	[ "$rss" -le "$THRESH_KB" ] && exit 0
+	NOW=$(date +%s); LASTT=$(cat $LAST 2>/dev/null || echo 0)
+	case "$LASTT" in ''|*[!0-9]*) LASTT=0;; esac
+	if [ $((NOW - LASTT)) -lt 300 ]; then
+		logger -t hy2watchdog "rss=${rss}kB over ${THRESH_MB}MB but in 5min cooldown, skip"
+		exit 0
+	fi
+	echo $NOW > $LAST
+	logger -t hy2watchdog "rss=${rss}kB over ${THRESH_MB}MB, restarting hysteria-client"
+	echo "state=restarted rss_kb=$rss thresh_mb=$THRESH_MB ts=$NOW" > /tmp/hy2watchdog.state
+	/etc/init.d/hysteria-client restart >/dev/null 2>&1
+	exit 0
+done
+exit 0

@@ -1,0 +1,1 @@
+{"luci-app-hysteria2":{"description":"Grant access to Hysteria2 client","read":{"file":{"/usr/bin/hy2api *":["exec"]},"ubus":{"file":["exec"]},"uci":["hysteria2"]},"write":{"file":{"/usr/bin/hy2api *":["exec"]},"ubus":{"file":["exec"]},"uci":["hysteria2"]}}}

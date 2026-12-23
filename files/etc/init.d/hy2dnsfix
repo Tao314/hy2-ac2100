@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# hy2dnsfix: regenerate dnsmasq fragment at boot (START=20, right
+# after dnsmasq=19). Fragment in /tmp/dnsmasq.d is volatile by design:
+# every boot rebuilds it, LuCI saves/reboots cannot revert DNS.
+START=20
+
+boot() {
+	/usr/bin/hy2bypass dnsfix >>/tmp/hy2dnsfix.log 2>&1
+}
+
+start() {
+	boot
+}

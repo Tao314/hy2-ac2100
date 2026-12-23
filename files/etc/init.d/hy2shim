@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+START=99
+USE_PROCD=1
+start_service() {
+  local socks=$(uci -q get hysteria2.client.socks_addr):$(uci -q get hysteria2.client.socks_port)
+  procd_open_instance
+  procd_set_param command /usr/bin/hy2shim
+  procd_set_param env HY2SHIM_SOCKS=$socks GODEBUG=madvdontneed=1
+  procd_set_param respawn 3600 5 5
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_close_instance
+}

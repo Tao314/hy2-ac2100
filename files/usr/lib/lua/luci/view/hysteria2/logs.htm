@@ -1,0 +1,52 @@
+<%+header%>
+<h2>Hysteria2 客户端</h2>
+
+<fieldset class="cbi-section">
+	<legend>日志</legend>
+	<div style="margin-bottom:4px">
+		<button class="cbi-button" id="btn-logs" onclick="logs()">刷新日志</button>
+		<span id="log-msg"></span>
+	</div>
+	<h4 style="margin:8px 0 4px">Hy2 日志（最近 30 行）</h4>
+	<pre id="log-hy2" style="white-space:pre-wrap; font-size:11px; line-height:1.4; padding:6px; margin:0 0 8px; max-height:400px; overflow:auto">加载中…</pre>
+	<h4 style="margin:8px 0 4px">垫片日志（TCP/UDP，最近 30 行）</h4>
+	<pre id="log-shim" style="white-space:pre-wrap; font-size:11px; line-height:1.4; padding:6px; margin:0; max-height:300px; overflow:auto">加载中…</pre>
+</fieldset>
+
+<script type="text/javascript">
+var base = '<%=luci.dispatcher.build_url("admin/services/hysteria2")%>';
+function logs() {
+	var btn = document.getElementById('btn-logs');
+	var msg = document.getElementById('log-msg');
+	btn.disabled = true;
+	msg.textContent = '处理中…';
+	var x = new XMLHttpRequest();
+	x.open('GET', base + '/api_logs?t=' + Date.now(), true);
+	x.timeout = 10000;
+	x.onreadystatechange = function() {
+		if (x.readyState != 4) return;
+		btn.disabled = false;
+		if (x.status == 200) {
+			try {
+				var d = JSON.parse(x.responseText);
+				document.getElementById('log-hy2').textContent = d.hy2 || '暂无日志';
+				document.getElementById('log-shim').textContent = d.shim || '暂无日志';
+				msg.textContent = '完成';
+				return;
+			} catch (e) {}
+		}
+		msg.textContent = '失败';
+		document.getElementById('log-hy2').textContent = '日志加载失败（HTTP ' + x.status + '），请重试';
+		document.getElementById('log-shim').textContent = '日志加载失败（HTTP ' + x.status + '），请重试';
+	};
+	x.ontimeout = function() {
+		btn.disabled = false;
+		msg.textContent = '失败';
+		document.getElementById('log-hy2').textContent = '日志加载超时，请重试';
+		document.getElementById('log-shim').textContent = '日志加载超时，请重试';
+	};
+	x.send(null);
+}
+logs();
+</script>
+<%+footer%>

@@ -1,0 +1,107 @@
+<%+header%>
+<h2>Hysteria2 客户端</h2>
+
+<fieldset class="cbi-section">
+	<legend>状态总览</legend>
+	<style type="text/css">
+		.hy2kv{width:auto;max-width:100%;border-collapse:collapse}
+		.hy2kv td{padding:4px 8px;vertical-align:middle}
+		.hy2kv td:first-child{width:200px;white-space:nowrap}
+		.hy2kv td:last-child{min-width:240px}
+		@media (max-width:600px){.hy2kv{width:100%}.hy2kv td{padding:3px 4px;font-size:12px}.hy2kv td:first-child{width:42%;white-space:normal}.hy2kv td:last-child{min-width:0}}
+	</style>
+	<table class="hy2kv">
+		<tr><td>Hy2 服务</td><td id="st-hy2">…</td></tr>
+		<tr><td>当前服务器</td><td id="st-server">…</td></tr>
+		<tr><td>服务器连接</td><td id="st-conn">…</td></tr>
+		<tr><td>垫片 hy2shim（TCP/UDP）</td><td id="st-shim">…</td></tr>
+		<tr><td>代理速度</td><td id="st-speed">…</td></tr>
+		<tr><td>累计代理流量</td><td id="st-traffic">…</td></tr>
+		<tr><td>代理出口 IP</td><td id="st-pexit">（点下方诊断获取）</td></tr>
+		<tr><td>直连出口 IP</td><td id="st-dexit">—</td></tr>
+		<tr><td>DNS 解析（google.com）</td><td id="st-dns">—</td></tr>
+	</table>
+	<div style="margin-top:6px">
+		<button class="cbi-button cbi-button-action" style="width:120px" onclick="diag()">一键诊断</button>
+		<span id="diag-msg"></span>
+	</div>
+</fieldset>
+
+<script type="text/javascript">
+var base = '<%=luci.dispatcher.build_url("admin/services/hysteria2")%>';
+function xhr(url, cb, errcb, timeout) {
+	var x = new XMLHttpRequest();
+	x.open('GET', url, true);
+	x.timeout = timeout || 15000;
+	x.onreadystatechange = function() {
+		if (x.readyState == 4) {
+			if (x.status == 200) {
+				try { cb(JSON.parse(x.responseText)); return; } catch (e) {}
+			}
+			if (errcb) errcb();
+		}
+	};
+	x.ontimeout = function() { if (errcb) errcb(); };
+	x.onerror = function() { if (errcb) errcb(); };
+	x.send(null);
+}
+function fmtSpeed(n) { return fmtBytes(n) + '/s（' + (Math.round(n * 8 / 100000) / 10) + ' Mbps）'; }
+function fmtSvc(s) {
+	if (!s.running) return '未运行';
+	var t = '运行中（PID ' + s.pid;
+	if (s.rss_kb) t += '，内存 ' + Math.round(s.rss_kb / 1024 * 10) / 10 + ' MB';
+	t += '，自启 ' + (s.autostart ? '开' : '关') + '）';
+	return t;
+}
+function fmtBytes(n) {
+	if (n == null || isNaN(n)) return '—';
+	var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+	while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+	return (i ? Math.round(n * 100) / 100 : Math.round(n)) + ' ' + u[i];
+}
+var prevTraffic = null;
+function refresh() {
+	xhr(base + '/api_status', function(d) {
+		document.getElementById('st-hy2').textContent = fmtSvc(d.hy2);
+		if (d.traffic) {
+			var now = Date.now();
+			if (prevTraffic && d.traffic.up_bytes >= prevTraffic.up &&
+			    d.traffic.down_bytes >= prevTraffic.down) {
+				var dt = (now - prevTraffic.t) / 1000;
+				document.getElementById('st-speed').textContent =
+					'↓ ' + fmtSpeed((d.traffic.down_bytes - prevTraffic.down) / dt) +
+					'　↑ ' + fmtSpeed((d.traffic.up_bytes - prevTraffic.up) / dt);
+			}
+			prevTraffic = { up: d.traffic.up_bytes, down: d.traffic.down_bytes, t: now };
+			document.getElementById('st-traffic').textContent =
+				'↓ ' + fmtBytes(d.traffic.down_bytes) + '　↑ ' + fmtBytes(d.traffic.up_bytes) +
+				'（网关运行以来）';
+		}
+		var srv = d.server && d.server.active ? (d.server.active + '（' + (d.server.host || '') + ':' + (d.server.port || '') + '）') : '—';
+	if (d.server && d.server.mismatch)
+		srv += ' ⚠ 配置指向 ' + (d.server.requested || '（未设置）') + ' 不存在，实际回退';
+	document.getElementById('st-server').textContent = srv;
+		document.getElementById('st-conn').textContent = d.hy2.connected ? '已连接' : (d.hy2.running ? '未连接（看日志）' : '—');
+		document.getElementById('st-shim').textContent = fmtSvc(d.shim);
+	}, function() {
+		['st-hy2', 'st-server', 'st-conn', 'st-shim'].forEach(function(id) {
+			var el = document.getElementById(id);
+			if (el.textContent == '…') el.textContent = '读取失败';
+		});
+	});
+}
+function diag() {
+	document.getElementById('diag-msg').textContent = '诊断中（约 10 秒）…';
+	xhr(base + '/api_diag', function(d) {
+		document.getElementById('st-pexit').textContent = d.proxy_exit || '获取失败';
+		document.getElementById('st-dexit').textContent = d.direct_exit || '获取失败';
+		document.getElementById('st-dns').textContent = d.dns || '获取失败';
+		document.getElementById('diag-msg').textContent = '诊断完成';
+	}, function() {
+		document.getElementById('diag-msg').textContent = '诊断失败，请重试';
+	}, 30000);
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+<%+footer%>

@@ -1,0 +1,215 @@
+<%+header%>
+<h2>Hysteria2 客户端</h2>
+
+<fieldset class="cbi-section">
+	<legend>服务控制</legend>
+	<style type="text/css">
+		.hy2ctl{border-collapse:separate; border-spacing:6px 3px; table-layout:fixed; width:auto; max-width:100%}
+		.hy2ctl td{vertical-align:middle; padding:1px 0}
+		/* 图标按钮靠主题 padding-left:28px 给左侧图标留位，只收上下/右，勿用 padding 简写覆盖左侧 */
+		.hy2ctl .cbi-button{box-sizing:border-box;padding-top:2px;padding-bottom:2px;padding-right:6px}
+		.hy2st{line-height:1.4; word-break:keep-all}
+		.hy2kv{width:auto;max-width:100%;border-collapse:collapse}
+		.hy2kv td{padding:4px 8px;vertical-align:middle}
+		.hy2kv td:first-child{width:220px;white-space:nowrap}
+		.hy2kv td:last-child{min-width:140px}
+		@media (max-width:600px){.hy2kv{width:100%}.hy2kv td{padding:3px 4px;font-size:12px}.hy2kv td:first-child{width:52%;white-space:normal}.hy2kv td:last-child{min-width:0}}
+		@media (max-width:600px){
+			.hy2ctl{width:100%}
+			.hy2ctl col.c-name{width:64px !important}
+			.hy2ctl col.c-btn{width:76px !important}
+			.hy2ctl col.c-st{width:auto !important}
+			.hy2st{font-size:12px}
+		}
+	</style>
+	<table class="hy2ctl">
+		<colgroup><col class="c-name" style="width:88px"/><col class="c-btn" style="width:96px"/><col class="c-btn" style="width:96px"/><col class="c-btn" style="width:96px"/><col class="c-st" style="width:300px"/></colgroup>
+		<tr>
+			<td></td>
+			<td style="text-align:center">开机自启</td>
+			<td style="text-align:center">运行控制</td>
+			<td style="text-align:center">操作</td>
+			<td></td>
+		</tr>
+		<tr>
+			<td style="white-space:nowrap">Hy2：</td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-hy2-auto" onclick="toggleAuto('hy2', this)">…</button></td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-hy2-toggle" onclick="toggleSvc('hy2', this)">…</button></td>
+			<td><button class="cbi-button cbi-button-reload" style="width:100%; box-sizing:border-box" onclick="act('hy2_restart', false, this)">重启</button></td>
+			<td class="hy2st" id="st-hy2"></td>
+		</tr>
+		<tr>
+			<td style="white-space:nowrap">TCP 垫片：</td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-shim-auto" onclick="toggleAuto('shim', this)">…</button></td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-shim-toggle" onclick="toggleSvc('shim', this)">…</button></td>
+			<td><button class="cbi-button cbi-button-reload" style="width:100%; box-sizing:border-box" onclick="act('shim_restart', false, this)">重启</button></td>
+			<td class="hy2st" id="st-shim"></td>
+		</tr>
+		<tr>
+			<td style="white-space:nowrap">UDP 垫片：</td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-udp-auto" title="开机自启：重启后 UDP 是否自动接管，不影响当前运行" onclick="toggleUdpAuto(this)">…</button></td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-udp-toggle" title="运行控制：立即开/停 UDP 接管，不改开机自启" onclick="toggleUdpRun(this)">…</button></td>
+			<td><button class="cbi-button cbi-button-reload" style="width:100%; box-sizing:border-box" title="重新应用 UDP 规则（不重启垫片进程，TCP 不受影响）" onclick="act('udp_restart', false, this)">重启</button></td>
+			<td class="hy2st" id="st-udp"></td>
+		</tr>
+		<tr>
+			<td style="white-space:nowrap">内存看门狗：</td>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-wd-toggle" title="Hy2 内存超阈值自动重启，防 OOM；5 分钟冷却防连环重启" onclick="toggleWatchdog(this)">…</button></td>
+			<td style="white-space:nowrap"><input id="wd-thresh" type="number" min="20" max="90" step="1" style="width:64px" title="阈值 MB（20–90），保存即生效"> MB</td>
+			<td><button class="cbi-button cbi-button-save" style="width:100%; box-sizing:border-box" onclick="saveWatchdogThresh(this)">保存阈值</button></td>
+			<td class="hy2st" id="st-wd"></td>
+		</tr>
+	</table>
+	<div><span id="ctl-msg"></span></div>
+</fieldset>
+
+<fieldset class="cbi-section">
+	<legend>透明网关（非大陆 IP 走 Hy2）</legend>
+	<table class="hy2kv">
+		<tr><td>总开关</td><td id="st-gw">…</td></tr>
+		<tr><td>已代理包数（TCP REDIRECT）</td><td id="st-gwp">—</td></tr>
+		<tr><td>已代理包数（UDP TPROXY）</td><td id="st-gwu">—</td></tr>
+		<tr><td>大陆直连包数</td><td id="st-gwd">—</td></tr>
+		<tr><td>大陆 IP 表条目</td><td id="st-gwn">—</td></tr>
+	</table>
+	<table class="hy2ctl">
+		<colgroup><col style="width:150px"/><col style="width:170px"/><col style="width:160px"/></colgroup>
+		<tr>
+			<td><button class="cbi-button" style="width:100%; box-sizing:border-box" id="btn-gw-toggle" onclick="toggleGw(this)">…</button></td>
+			<td><button class="cbi-button cbi-button-reload" style="width:100%; box-sizing:border-box" onclick="act('gw_update', true, this)">更新大陆 IP 表</button></td>
+			<td><span id="gw-msg"></span></td>
+		</tr>
+	</table>
+</fieldset>
+
+<script type="text/javascript">
+var base = '<%=luci.dispatcher.build_url("admin/services/hysteria2")%>';
+var state = { hy2: null, shim: null, gw: null, udpAuto: null, udpRun: null, wd: null };
+function xhr(url, cb, errcb) {
+	var x = new XMLHttpRequest();
+	x.open('GET', url, true);
+	x.timeout = 15000;
+	x.onreadystatechange = function() {
+		if (x.readyState == 4) {
+			if (x.status == 200) {
+				try { cb(JSON.parse(x.responseText)); return; } catch (e) {}
+			}
+			if (errcb) errcb();
+		}
+	};
+	x.ontimeout = function() { if (errcb) errcb(); };
+	x.onerror = function() { if (errcb) errcb(); };
+	x.send(null);
+}
+function fmtSvc(s) {
+	if (!s.running) return '未运行';
+	var t = '运行中 · PID ' + s.pid;
+	if (s.rss_kb) t += '<br>内存 ' + Math.round(s.rss_kb / 1024 * 10) / 10 + ' MB';
+	return t;
+}
+function styleBtn(id, style, text) {
+	var b = document.getElementById(id);
+	b.className = 'cbi-button cbi-button-' + style;
+	b.textContent = text;
+	b.disabled = false;
+}
+function refresh() {
+	xhr(base + '/api_status', function(d) {
+		state.hy2 = d.hy2; state.shim = d.shim; state.gw = d.gateway.enabled;
+		state.udpAuto = (typeof d.gateway.udp_auto === 'boolean') ? d.gateway.udp_auto : null;
+		state.udpRun = (typeof d.gateway.udp_running === 'boolean') ? d.gateway.udp_running : null;
+		document.getElementById('st-hy2').innerHTML = fmtSvc(d.hy2);
+		document.getElementById('st-shim').innerHTML = fmtSvc(d.shim);
+		styleBtn('btn-hy2-auto', d.hy2.autostart ? 'save' : 'reset', d.hy2.autostart ? '已启用' : '已禁用');
+		styleBtn('btn-hy2-toggle', d.hy2.running ? 'remove' : 'apply', d.hy2.running ? '停止' : '开始');
+		styleBtn('btn-shim-auto', d.shim.autostart ? 'save' : 'reset', d.shim.autostart ? '已启用' : '已禁用');
+		styleBtn('btn-shim-toggle', d.shim.running ? 'remove' : 'apply', d.shim.running ? '停止' : '开始');
+		document.getElementById('st-gw').textContent = d.gateway.enabled ? '开' : '关';
+		document.getElementById('st-gwp').textContent = d.gateway.proxied_pkts;
+		document.getElementById('st-gwu').textContent = (typeof d.gateway.udp_pkts === 'number') ? d.gateway.udp_pkts : '—';
+		document.getElementById('st-gwd').textContent = d.gateway.direct_pkts;
+		document.getElementById('st-gwn').textContent = d.gateway.chnroute_entries;
+		styleBtn('btn-gw-toggle', d.gateway.enabled ? 'save' : 'reset', d.gateway.enabled ? '网关：已开启' : '网关：已关闭');
+		var wd = d.watchdog || { enabled: true, threshold_mb: 50 };
+		state.wd = wd.enabled;
+		styleBtn('btn-wd-toggle', wd.enabled ? 'save' : 'reset', wd.enabled ? '已启用' : '已禁用');
+		var wdIn = document.getElementById('wd-thresh');
+		if (wdIn && document.activeElement !== wdIn) wdIn.value = wd.threshold_mb;
+		var rss = d.hy2.rss_kb ? (Math.round(d.hy2.rss_kb / 1024 * 10) / 10) : '—';
+		var last = wd.last_ts ? new Date(wd.last_ts * 1000).toLocaleString() : '无';
+		document.getElementById('st-wd').innerHTML = (wd.enabled ? '已启用' : '已停用')
+			+ ' · 当前 RSS ' + rss + 'MB / 阈值 ' + wd.threshold_mb + 'MB'
+			+ '<br>最近触发：' + last;
+		if (state.udpAuto === null || state.udpRun === null) {
+			document.getElementById('st-udp').textContent = '状态未知（接口未返回）';
+			styleBtn('btn-udp-auto', 'reset', '未知');
+			styleBtn('btn-udp-toggle', 'reset', '未知');
+		} else {
+			styleBtn('btn-udp-auto', state.udpAuto ? 'save' : 'reset', state.udpAuto ? '已启用' : '已禁用');
+			styleBtn('btn-udp-toggle', state.udpRun ? 'remove' : 'apply', state.udpRun ? '停止' : '开始');
+			var udpPid = d.gateway.udp_pid ? ' · PID ' + d.gateway.udp_pid + '（与 TCP 同进程）' : '';
+			document.getElementById('st-udp').innerHTML = state.udpRun
+				? ('已开启' + udpPid + (d.gateway.enabled ? '' : ' · 网关关，未接管') + '<br>已代理 ' + d.gateway.udp_pkts + ' 包 · 443 拒绝回退 TCP')
+				: ((d.gateway.udp_reject ? '已关闭 · 443 已拒绝回退 TCP' : '已关闭') + udpPid);
+		}
+	}, function() {
+		document.getElementById('ctl-msg').textContent = '状态读取失败，稍后自动重试';
+	});
+}
+function act(a, showmsg, btn, extra) {
+	var msgEl = document.getElementById(showmsg ? 'gw-msg' : 'ctl-msg');
+	if (btn) btn.disabled = true;
+	msgEl.textContent = '处理中…';
+	xhr(base + '/api_action?act=' + a + (extra || ''), function(d) {
+		msgEl.textContent = d.msg || (d.ok ? '完成' : '失败');
+		setTimeout(refresh, 800);
+	}, function() {
+		msgEl.textContent = '请求失败，请重试';
+		if (btn) btn.disabled = false;
+		setTimeout(refresh, 800);
+	});
+}
+function toggleSvc(which, btn) {
+	var s = state[which];
+	if (!s) return;
+	act(which + (s.running ? '_stop' : '_start'), false, btn);
+}
+function toggleAuto(which, btn) {
+	var s = state[which];
+	if (!s) return;
+	act(which + (s.autostart ? '_auto_off' : '_auto_on'), false, btn);
+}
+function toggleGw(btn) {
+	if (state.gw === null) return;
+	act(state.gw ? 'gw_off' : 'gw_on', false, btn);
+}
+function toggleUdpAuto(btn) {
+	if (state.udpAuto === null) {
+		document.getElementById('ctl-msg').textContent = 'UDP 状态未知，先刷新页面';
+		return;
+	}
+	act(state.udpAuto ? 'udp_auto_off' : 'udp_auto_on', false, btn);
+}
+function saveWatchdogThresh(btn) {
+	var v = document.getElementById('wd-thresh').value;
+	if (!/^\d+$/.test(v) || +v < 20 || +v > 90) {
+		document.getElementById('ctl-msg').textContent = '阈值须为 20–90 的整数 MB';
+		return;
+	}
+	act('watchdog_threshold', false, btn, '&mb=' + v);
+}
+function toggleWatchdog(btn) {
+	if (state.wd === null) return;
+	act(state.wd ? 'watchdog_off' : 'watchdog_on', false, btn);
+}
+function toggleUdpRun(btn) {
+	if (state.udpRun === null) {
+		document.getElementById('ctl-msg').textContent = 'UDP 状态未知，先刷新页面';
+		return;
+	}
+	act(state.udpRun ? 'udp_run_off' : 'udp_run_on', false, btn);
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+<%+footer%>
